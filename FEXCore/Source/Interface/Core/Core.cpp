@@ -1547,6 +1547,49 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   FEXCORE_PROFILE_SCOPED("CompileBlock");
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 
+  /* iOS-Madeira ml1319: WHO ASKS FOR A BLOCK IN THE BAND, AND FROM WHERE?
+   *
+   * Measured fact (run ecdin1, probe ml1315): the EC->x86 handoff delivers the
+   * arena RIP correctly and the FIRST compile is right --
+   *     GuestRIP=0x70692d0020 frame.rip=0x70692d0020 same=true
+   * -- and the very next compile is
+   *     GuestRIP=0x70453d8887 frame.rip=0x70692d0020 same=false
+   * i.e. State.rip is still the arena while CompileBlock is handed a different
+   * address, and 0x70453d8887 is the invariant truncated band form of the IMAGE
+   * page 0x1453d8887 (committed PAGE_EXECUTE_READ, MEM_IMAGE) whose page is a
+   * synthetic MEM_RESERVE to Wine, so the decode ends in NoExec.
+   *
+   * So State.rip is NOT corrupted; the corruption is in the RIP argument on the
+   * way into compilation. The emitted dispatcher calls this function from one of
+   * a handful of sites (normal NoBlock, single-step, EC variants) with the guest
+   * RIP in x2, so the return address here identifies the site that produced the
+   * bad value. Print it, plus its offset into the RX pool, so the site can be
+   * disassembled. Band-filtered and counted only when in band. */
+  /* Only the DISAGREEMENT IN THE FAULT BAND is interesting. Two filters were
+   * wrong before this one:
+   *   1. band-only    -- spent the whole budget on ordinary 0x71e9... blocks.
+   *   2. != frame.rip -- spent it on ordinary indirect-branch compiles, where the
+   *      frame holds the block being executed and GuestRIP is the branch target.
+   *      That is normal FEX behaviour and looks identical in shape to the bug.
+   * The actual bug is the one address that is neither the arena nor a normal pool
+   * block: 0x70453d8887, i.e. 0x7000000000 + low32(image VA). Filter on that
+   * sub-band so the budget is reserved for it alone. */
+  if (GuestRIP >= 0x7040000000ull && GuestRIP < 0x7050000000ull &&
+      GuestRIP != static_cast<uint64_t>(Frame->State.rip)) {
+    static std::atomic<uint32_t> BandN {};
+    if (BandN.fetch_add(1, std::memory_order_relaxed) < 24) {
+      const char* RxEnv = getenv("WINE_IOS_JIT_RX");
+      const char* SzEnv = getenv("WINE_IOS_JIT_SIZE");
+      const uint64_t Rx = RxEnv ? strtoull(RxEnv, nullptr, 16) : 0;
+      const uint64_t Sz = SzEnv ? strtoull(SzEnv, nullptr, 16) : 0;
+      const uint64_t HostRet = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+      LogMan::Msg::EFmt("[cb-band] ml1319 FAULTBAND GuestRIP={:#x} frame.rip={:#x} host_ret={:#x} in_pool={} pooloff={:#x}",
+                        GuestRIP, static_cast<uint64_t>(Frame->State.rip), HostRet,
+                        (Rx && HostRet >= Rx && HostRet < Rx + Sz) ? 1 : 0,
+                        (Rx && HostRet >= Rx && HostRet < Rx + Sz) ? HostRet - Rx : 0ull);
+    }
+  }
+
 #ifdef FEX_IOS_HOST
   /* ml648: consume any pending Mono-backpatcher event.
    *

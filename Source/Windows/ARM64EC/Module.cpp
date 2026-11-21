@@ -891,6 +891,41 @@ public:
 extern "C" void SyncThreadContext(CONTEXT* Context) {
   ProcessPendingCrossProcessEmulatorWork();
   auto* Thread = GetCPUArea().ThreadState();
+
+  /* iOS-Madeira ml1318: WATCH State.rip ACROSS THE EC->x86 HANDOFF.
+   *
+   * Established boundary: Wine delivers the arena resume RIP (e.g. 0x70732e0020,
+   * from the VEH's CONTINUE_EXECUTION) into CPUArea.ContextAmd64, and FEX's block
+   * compiler then reports GuestRIP=0x70453d8887 -- the truncated band form of the
+   * IMAGE page 0x1453d8887, which is a real committed PAGE_EXECUTE_READ MEM_IMAGE
+   * mapping. The pixel-perfect numeric relationship is
+   *     0x70453d8887 == 0x7000000000 + (0x1453d8887 & 0xffffffff)
+   * and it is INVARIANT across 75 observations while the pool base moves, so it is
+   * built by a 32-bit truncation of a session-constant VA, not by pool translation.
+   * No such truncation exists anywhere in Madeira's own C, so the question is
+   * whether FEX overwrites State.rip after this load (the CONTEXT_CONTROL guard
+   * below is exactly the kind of thing that leaves a STALE value in place).
+   *
+   * Unconditional, because a silent probe is what has cost runs here before: a
+   * band-limited cap hides the one line that matters. Capped generously and
+   * printed at E level so it survives the guest-log filter. */
+  {
+    static std::atomic<uint32_t> N {};
+    auto& St = Thread->CurrentFrame->State;
+    const uint64_t FRip = static_cast<uint64_t>(Context->Rip);
+    /* Count only in-band handoffs. The first version incremented on every call,
+     * so the 64-entry budget was spent on ordinary non-band handoffs before FH6
+     * ever reached the arena and the probe printed nothing -- a silent probe that
+     * looks exactly like "this code did not run". */
+    if (FRip >= 0x7000000000ull && FRip < 0x8000000000ull &&
+        N.fetch_add(1, std::memory_order_relaxed) < 32) {
+      LogMan::Msg::EFmt("[ec-sync] ml1318 ctx.Rip={:#x} ctx.ContextFlags={:#x} has_CONTROL={} "
+                        "state.rip_before={:#x}",
+                        FRip, static_cast<uint64_t>(Context->ContextFlags),
+                        (Context->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL, static_cast<uint64_t>(St.rip));
+    }
+  }
+
   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
   // This is advisable over dropping their values as thread suspend/resume uses this function, and that can happen at any point in guest code.
   static constexpr uint32_t ECValidEFlagsMask {(1U << FEXCore::X86State::RFLAG_OF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) |
@@ -900,6 +935,21 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
   uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
   Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
   Exception::LoadStateFromECContext(Thread, *Context);
+
+  /* ml1318 (cont.): did the load actually write the RIP we were handed? If
+   * has_CONTROL was true and this disagrees with ctx.Rip, the corruption is below
+   * this point; if they agree, State.rip is clobbered LATER and that is who to
+   * chase. One line per handoff in the band, capped. */
+  {
+    static std::atomic<uint32_t> N2 {};
+    auto& St2 = Thread->CurrentFrame->State;
+    const uint64_t CtxRip = static_cast<uint64_t>(Context->Rip);
+    if (CtxRip >= 0x7000000000ull && CtxRip < 0x8000000000ull &&
+        N2.fetch_add(1, std::memory_order_relaxed) < 32) {
+      LogMan::Msg::EFmt("[ec-sync] ml1318 AFTER load: ctx.Rip={:#x} -> state.rip={:#x} match={}", CtxRip,
+                        static_cast<uint64_t>(St2.rip), CtxRip == static_cast<uint64_t>(St2.rip));
+    }
+  }
 }
 
 #ifdef FEX_IOS_HOST
