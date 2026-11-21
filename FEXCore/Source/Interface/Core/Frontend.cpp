@@ -1502,6 +1502,69 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
 #endif
 }
 
+/* ml1325: what did the guest last mark executable, and does it hold code?
+ *
+ * The single guest NtProtectVirtualMemory in a boot session is PAGE_EXECUTE (0x10) --
+ * a seal applied to a region that was already writable, i.e. the protector finishing
+ * the region it decrypted into. It never asks for write access on the image's .text
+ * (which is 0x60000020: no MEM_WRITE, so PAGE_EXECUTE_READ), so a store to .text
+ * cannot be the mechanism. The question this answers is whether that sealed region
+ * actually contains decrypted code: if it does, the decryptor ran, wrote somewhere
+ * other than .text, and the fault is a computed target pointing at the wrong copy.
+ *
+ * MarkGuestExecutableRange is called with the guest range for exactly that seal, so the
+ * range is captured here and the bytes are dumped when a decode fails. Guest addresses
+ * are host addresses for these ranges on iOS (the same identity the SMC interval log
+ * relies on), but the read is still bounded to a sane range so a bogus capture cannot
+ * fault the process that is already failing. */
+extern "C" {
+uint64_t g_IosLastExecStart = 0;
+uint64_t g_IosLastExecLen = 0;
+uint32_t g_IosExecRangeCount = 0;
+}
+
+extern "C" void IosNoteExecutableRange(uint64_t Start, uint64_t Len) {
+  g_IosLastExecStart = Start;
+  g_IosLastExecLen = Len;
+  ++g_IosExecRangeCount;
+  /* ml1326: SEAL_TRACE_SITES -- the two sites that die with ciphertext intact. A seal over one of
+   * them would mean the protector did reach the page (and something else refused the write); a
+   * seal that never mentions them, after 718 seals, means the page was never touched at all. */
+  constexpr uint64_t SiteA = 0x14537099Cull;
+  constexpr uint64_t SiteB = 0x1453D8884ull;
+  const bool CoversA = Start <= SiteA && SiteA < Start + Len;
+  const bool CoversB = Start <= SiteB && SiteB < Start + Len;
+  if (CoversA || CoversB) {
+    LogMan::Msg::EFmt("[seal-trace] #{} start={:X} len={:X} covers=[{}{}]", g_IosExecRangeCount, Start, Len,
+                      CoversA ? "0x537099C" : "", CoversB ? "0x53D8884" : "");
+  }
+  if (g_IosExecRangeCount <= 24) {
+    LogMan::Msg::EFmt("[seal-trace] #{} start={:X} len={:X}", g_IosExecRangeCount, Start, Len);
+  }
+}
+
+static void IosDumpSealedRange(uint64_t Pc) {
+  const uint64_t Start = g_IosLastExecStart;
+  const uint64_t Len = g_IosLastExecLen;
+  const bool Covers = Start && Len && Pc >= Start && Pc < Start + Len;
+  LogMan::Msg::EFmt("[rip-arena] sealed-count={} start={:X} len={:X} covers-fault={}", g_IosExecRangeCount,
+                    Start, Len, Covers ? 1 : 0);
+  if (!Start || !Len || Start < 0x10000 || Len > (1ULL << 40)) {
+    return;
+  }
+  constexpr int NumBytes = 64;
+  const auto *P = reinterpret_cast<const uint8_t *>(Start);
+  char Bytes[NumBytes * 3 + 1];
+  const char *HexDigits = "0123456789abcdef";
+  for (int i = 0; i < NumBytes; ++i) {
+    Bytes[i * 3 + 0] = HexDigits[P[i] >> 4];
+    Bytes[i * 3 + 1] = HexDigits[P[i] & 0xf];
+    Bytes[i * 3 + 2] = (i == NumBytes - 1) ? '\0' : ' ';
+  }
+  Bytes[NumBytes * 3] = '\0';
+  LogMan::Msg::EFmt("[rip-arena] head={}", Bytes);
+}
+
 bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst) {
   DecodeInstructionsAtEntry(&Thread, InstStream, PC, MaxInst);
   bool Uncacheable = HitBadRelocation;
@@ -1509,7 +1572,27 @@ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const
   return !Uncacheable;
 }
 
+/* ml1323: record the guest RIPs this process has decoded, so a fatal decode can say HOW
+ * execution got there. The two ciphertext .text sites have no static caller anywhere in the
+ * image (no E8/E9 to them, no absolute immediate), so the only way to learn the arrival path is
+ * to capture it at runtime. Decode order is execution order on a cold path, which is exactly the
+ * boot window this fires in. Cheap: one store per compiled block, fixed size, no allocation. */
+static uint64_t g_rip_ring[32];
+static uint32_t g_rip_ring_pos = 0;
+static uint64_t g_rip_ring_total = 0;
+static uint64_t g_rip_first = 0;
+
+static void IosRecordGuestRip(uint64_t PC) {
+  if (!g_rip_first) {
+    g_rip_first = PC;
+  }
+  g_rip_ring[g_rip_ring_pos & 31] = PC;
+  ++g_rip_ring_pos;
+  ++g_rip_ring_total;
+}
+
 void Decoder::DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, const uint8_t* _InstStream, uint64_t PC, uint64_t MaxInst) {
+  IosRecordGuestRip(PC);
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.ContainsWritableCode = false;
@@ -1695,6 +1778,15 @@ void Decoder::DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thre
               Bytes[NumBytes * 3] = '\0';
               LogMan::Msg::EFmt("[entry-invalid] op={:X} entry={:X} decoded={} bytes={}",
                                 OpAddress, BlockIt->Entry, DecodedSize, Bytes);
+              /* ml1323: the arrival path. Without a static caller in the image, the decoded-RIP
+               * history is the only evidence of how execution reached a ciphertext entry point. */
+              LogMan::Msg::EFmt("[rip-path] total={} first={:X} last={:X}", g_rip_ring_total, g_rip_first, PC);
+              IosDumpSealedRange(PC);
+              const uint32_t Count = g_rip_ring_total < 32 ? static_cast<uint32_t>(g_rip_ring_total) : 32;
+              for (uint32_t i = 0; i < Count; ++i) {
+                const uint32_t Idx = (g_rip_ring_pos - Count + i) & 31;
+                LogMan::Msg::EFmt("[rip-path]   #{} {:X}", i, g_rip_ring[Idx]);
+              }
             }
           }
         }

@@ -165,6 +165,10 @@ uint64_t WineNtContinueSyscallId;
 uint64_t WineNtAllocateVirtualMemorySyscallId;
 uint64_t WineNtProtectVirtualMemorySyscallId;
 
+/* ml1325: defined in FEXCore/Source/Interface/Core/Frontend.cpp; carries the guest range of the
+ * most recent PAGE_EXECUTE seal so a failed decode can report whether it holds decrypted code. */
+extern "C" void IosNoteExecutableRange(uint64_t, uint64_t);
+
 NTSTATUS NtContinueNative(ARM64_NT_CONTEXT* NativeContext, BOOLEAN Alert);
 NTSTATUS NtAllocateVirtualMemoryNative(HANDLE, PVOID*, ULONG_PTR, SIZE_T*, ULONG, ULONG);
 NTSTATUS NtProtectVirtualMemoryNative(HANDLE, PVOID*, SIZE_T*, ULONG, ULONG*);
@@ -754,6 +758,55 @@ public:
   uint64_t HandleSyscall(FEXCore::Core::CpuStateFrame* Frame, FEXCore::HLE::SyscallArguments* Args) override {
     ProcessPendingCrossProcessEmulatorWork();
 
+#ifdef FEX_IOS_HOST
+    /* ml1324: (A)-vs-(B) without an IPA build.
+     *
+     * The open question is whether the protector ever *tries* to make the faulting
+     * .text page writable. Doing that requires NtProtectVirtualMemory first -- a page
+     * cannot be written while it is read-only, so the write cannot be silently dropped
+     * before the protection call. If a write-granting NtProtectVirtualMemory on the
+     * faulting page's range is issued and the bytes still do not change, that is (A):
+     * our own protection/VirtualAlloc semantics ate the store. If no such call is ever
+     * issued after the VEH is registered, the decrypt pass never ran at all (B), and no
+     * amount of work on the store path can fix it.
+     *
+     * This is the same split the doc says needs a native store-trap in the unix layer.
+     * It does not: the syscall funnel sees the request before any store can happen, and
+     * this half of FEX ships as a .wcp.
+     *
+     * Logged as raw register values on purpose. Rdx/R8 are GUEST pointers to the
+     * caller's base/size variables and dereferencing them from host code would fault
+     * across the band remap, so the arguments are reported, not read.
+     * NT x64 syscall ABI: Rcx=handle Rdx=&base R8=&size R9=newprot [stack]=&oldprot. */
+    {
+      static uint32_t TotalSyscalls = 0;
+      static uint32_t ProtectCalls = 0;
+      ++TotalSyscalls;
+      const uint64_t SyscallNum = Frame->State.gregs[FEXCore::X86State::REG_RAX];
+      if (TotalSyscalls == 1) {
+        LogMan::Msg::EFmt("[protect-probe] armed protect-id={} (0 = never resolved)",
+                          WineNtProtectVirtualMemorySyscallId);
+      }
+      if (WineNtProtectVirtualMemorySyscallId && SyscallNum == WineNtProtectVirtualMemorySyscallId) {
+        ++ProtectCalls;
+        /* Bounded: the interesting question is whether ANY write-granting call reaches
+         * the faulting page, so the first 16 are enough and the total is printed on the
+         * last one through the running count. */
+        if (ProtectCalls <= 16) {
+          LogMan::Msg::EFmt("[protect-probe] #{} rip={:X} newprot={:#x} handle={:#x} baseptr={:#X} szptr={:#X}",
+                            ProtectCalls, Frame->State.rip,
+                            Frame->State.gregs[FEXCore::X86State::REG_R9],
+                            Frame->State.gregs[FEXCore::X86State::REG_RCX],
+                            Frame->State.gregs[FEXCore::X86State::REG_RDX],
+                            Frame->State.gregs[FEXCore::X86State::REG_R8]);
+        } else if (!(ProtectCalls % 64)) {
+          LogMan::Msg::EFmt("[protect-probe] #{} rip={:X} newprot={:#x} ...", ProtectCalls,
+                            Frame->State.rip, Frame->State.gregs[FEXCore::X86State::REG_R9]);
+        }
+      }
+    }
+#endif
+
     // Manually raise an exeption with the current JIT state packed into a native context, ntdll handles this and
     // reenters the JIT (see dlls/ntdll/signal_arm64ec.c in wine).
     uint64_t FPCR, FPSR;
@@ -791,6 +844,10 @@ public:
   }
 
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+#ifdef FEX_IOS_HOST
+    /* ml1325: the guest's PAGE_EXECUTE seal arrives here with the exact range it covers. */
+    IosNoteExecutableRange(Start, Length);
+#endif
     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
   }
 
