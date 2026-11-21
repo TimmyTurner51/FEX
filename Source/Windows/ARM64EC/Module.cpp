@@ -1136,8 +1136,14 @@ NTSTATUS ProcessInit() {
  * __DATE__/__TIME__ below is compiler-generated and therefore the
  * authoritative identity; if the two disagree, the tag is wrong, not the
  * build. */
-#define MADEIRA_REV "ml1303"
+#define MADEIRA_REV "ml1322"
   LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " compiled " __DATE__ " " __TIME__);
+  /* Positive proof that the ported fh6-fex series is in THIS binary. Five FEX pushes on
+   * 2026-11-21 all "verified by read-back" while the session kept loading an older copy, and the
+   * build-id could not tell us: ninja reuses Module.cpp's object, so __DATE__ freezes at the last
+   * time this file changed and reads 04:20:19 in a build from 08:42. A marker compiled into the
+   * code that implements the ported behaviour cannot lie about which code is running. */
+  LogMan::Msg::EFmt("[port] fh6-fex 0001 L1-mask-sync + 0002 ContainsWritableCode + 0004 trampoline-VMA-fallback rev=ml1322");
 #ifdef FEX_IOS_HOST
   /* ml751: flush the VA band selector's beacons.
    *
