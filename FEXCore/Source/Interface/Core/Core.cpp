@@ -883,6 +883,37 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   FEXCORE_PROFILE_SCOPED("GenerateIR");
   FEX_MadeiraIRCapClear(); // ml623: never inherit a previous compile's mark
 
+  /* iOS-Madeira ml1315: WHO TRUNCATES THE RIP?
+   *
+   * fh6's anti-tamper VEH returns CONTINUE_EXECUTION for an arena address
+   * (measured: 0x706F2D0020), Wine converts it to the AMD64 Rip verbatim
+   * (measured: identical), and four log lines later the guest is reported as
+   * executing 0x70453D8887. That value is 0x7000000000 + (0x1453D8887 &
+   * 0xFFFFFFFF) -- the guest base plus the low 32 bits of the PRE-VEH image
+   * address. So before this function is reached, the RIP has been replaced by
+   * the stale image address and then truncated.
+   *
+   * Print the RIP this function is actually asked to compile, next to the RIP
+   * the guest frame holds, for entries in the guest band only. Same reason as
+   * ml188: a global cap burns itself on early loader traffic and goes blind.
+   * Once we know which of the two is already wrong, the truncation site (the
+   * GetGuestBase()+RIP path, or the ARM64EC entry publishing the stale frame
+   * RIP) is a single expression. */
+  if (GuestRIP >= 0x7040000000ull && GuestRIP < 0x7080000000ull) {
+    /* Narrow on purpose. The guest band is 0x700..0x740, but 0x71e.. is the JIT
+     * pool's mapped images and they compile constantly, which drowned the probe
+     * twice (once on occurrences, once on distinct values). The two addresses
+     * that matter are the arena resume address (0x706..-0x707..) and the banded
+     * fault address (0x7045..), and both are inside 0x704..-0x708. */
+    static std::atomic<uint32_t> BandN {};
+    if (BandN.fetch_add(1, std::memory_order_relaxed) < 16) {
+      const uint64_t FrameRIP = (Thread && Thread->CurrentFrame)
+        ? Thread->CurrentFrame->State.rip : 0xFFFFFFFFFFFFFFFFull;
+      LogMan::Msg::EFmt("[fe-rip] ml1315 GuestRIP={:#x} frame.rip={:#x} same={}",
+                        GuestRIP, FrameRIP, GuestRIP == FrameRIP);
+    }
+  }
+
   /* iOS-Madeira ml250: Thread->OpDispatcher has been observed NULL here, faulting as
    * `str xzr,[x0,#0x378]` with x0=0 inside IREmitter::ResetWorkingList and killing the
    * process (unhandled c0000005, ml247 via chromehtml.dll -> tier0_s64).
@@ -974,6 +1005,21 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
 #endif
 
+    // MADEIRA fh6-fex 0002, second half. Under SMCChecks=full a block only needs per-instruction
+    // validation if its bytes came from a range that was writable while decoding: anything else
+    // can only change through a protection change or remap, which the frontend invalidates
+    // already, so re-reading it before every instruction buys nothing.
+    //
+    // The reference does this with one CRC per 255-byte chunk at block entry. This fork's
+    // ValidateCode op carries 16 raw bytes, so that half needs the op widened first; until then
+    // the cheaper correct subset is to skip the check for provably non-writable code.
+    // Off unless FEX_SMC_WRITABLE_ONLY=1, so the default path stays bit-for-bit what it was.
+    static int fh6_smc_writable_only = -1;
+    if (fh6_smc_writable_only < 0) {
+      const char* Env = getenv("FEX_SMC_WRITABLE_ONLY");
+      fh6_smc_writable_only = Env && Env[0] == '1' && Env[1] == '\0';
+    }
+
     for (size_t j = 0; j < CodeBlocks->size(); ++j) {
       const FEXCore::Frontend::Decoder::DecodedBlocks& Block = CodeBlocks->at(j);
 
@@ -1053,7 +1099,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
-        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || HotSMCBlock) {
+        const bool NeedsSMCCheck =
+            (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL &&
+             (!fh6_smc_writable_only || BlockInfo->ContainsWritableCode)) ||
+            Block.ForceFullSMCDetection || HotSMCBlock;
+
+        if (NeedsSMCCheck) {
           // Compare against the bytes the decoder read, not a second read of guest memory: code
           // rewritten between the two reads (HotSpot's `jmp $` placeholder replaced by the final jump
           // while a thread was translating it) would be checked against its new bytes but run as the
