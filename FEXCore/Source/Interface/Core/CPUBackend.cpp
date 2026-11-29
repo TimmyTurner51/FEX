@@ -10,6 +10,7 @@
 #include <FEXCore/Utils/PrctlUtils.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 #if defined(__linux__)
 #include <linux/prctl.h>
@@ -45,6 +46,50 @@ namespace CPU {
   // We don't want to move above 128MB atm because that means we will have to encode longer jumps
   static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
 #endif
+
+  /* fh6-fex 0004: lockless registry of every live code buffer range, so the signal
+   * handler can answer "is this address JIT code?" for a buffer the current chain no
+   * longer names. Not the current chain only: a thread that migrated to a newer chain
+   * can still be executing blocks, or returning into them, from an older one. */
+  namespace {
+    struct LiveCodeRange {
+      std::atomic<uintptr_t> Begin {};
+      std::atomic<uintptr_t> End {};
+    };
+    constexpr size_t MaxLiveCodeBuffers = 256;
+    LiveCodeRange LiveCodeBuffers[MaxLiveCodeBuffers];
+
+    void RegisterLiveCodeBuffer(uintptr_t Begin, uintptr_t End) {
+      for (auto& Range : LiveCodeBuffers) {
+        uintptr_t Expected = 0;
+        if (Range.Begin.compare_exchange_strong(Expected, Begin, std::memory_order_acq_rel)) {
+          Range.End.store(End, std::memory_order_release);
+          return;
+        }
+      }
+      LogMan::Msg::EFmt("Live code buffer table full");
+    }
+
+    void UnregisterLiveCodeBuffer(uintptr_t Begin) {
+      for (auto& Range : LiveCodeBuffers) {
+        if (Range.Begin.load(std::memory_order_acquire) == Begin) {
+          Range.End.store(0, std::memory_order_release);
+          Range.Begin.store(0, std::memory_order_release);
+          return;
+        }
+      }
+    }
+  } // namespace
+
+  bool CodeBuffer::AnyLiveContains(uintptr_t Address) {
+    for (const auto& Range : LiveCodeBuffers) {
+      const auto Begin = Range.Begin.load(std::memory_order_acquire);
+      if (Begin && Address >= Begin && Address < Range.End.load(std::memory_order_acquire)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   constexpr static uint64_t NamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX][2] = {
     {0x0003'0002'0001'0000ULL, 0x0007'0006'0005'0004ULL}, // NAMED_VECTOR_INCREMENTAL_U16_INDEX
@@ -515,8 +560,11 @@ namespace CPU {
     return *Buffer.LookupCache;
   }
 
-  CodeBuffer::CodeBuffer(size_t Size)
-    : AllocatedSize(Size) {
+  CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<CodeBuffer> Prev)
+    : AllocatedSize(Size)
+    , LookupCache(Prev ? Prev->LookupCache : fextl::make_shared<GuestToHostMap>())
+    , PrevInChain(std::move(Prev))
+    , ChainBytes(Size + (PrevInChain ? PrevInChain->ChainBytes : 0)) {
     Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
 #ifdef FEX_IOS_HOST
     /* iOS-Madeira ml364: exec allocations come from the finite JIT pool, and
@@ -549,15 +597,20 @@ namespace CPU {
       LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
     }
 
-    FEXCore::Allocator::VirtualName("FEXMemJIT", reinterpret_cast<void*>(Ptr), Size);
+    if (ShouldBeNamed) {
+      FEXCore::Allocator::VirtualName("FEXMemJIT", reinterpret_cast<void*>(Ptr), Size);
+    }
 
     // Huge-pages reduce the amount of iTLB misses dramatically when it works.
     FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<void*>(Ptr), Size, FEXCore::Allocator::THPControl::Enable);
 
-    LookupCache = fextl::make_unique<GuestToHostMap>();
+    /* fh6-fex 0004: publish the range before anything in it can be linked. Uses AllocatedSize,
+     * not Size: the iOS ladder above may have degraded it after a pool refusal. */
+    RegisterLiveCodeBuffer(reinterpret_cast<uintptr_t>(Ptr), reinterpret_cast<uintptr_t>(Ptr) + UsableSize());
   }
 
   CodeBuffer::~CodeBuffer() {
+    UnregisterLiveCodeBuffer(reinterpret_cast<uintptr_t>(Ptr));
     FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
   }
 
@@ -570,7 +623,7 @@ namespace CPU {
   }
 #endif
 
-  auto CodeBufferManager::AllocateNew(size_t Size) -> fextl::shared_ptr<CodeBuffer> {
+  auto CodeBufferManager::AllocateNew(size_t Size, fextl::shared_ptr<CodeBuffer> Prev) -> fextl::shared_ptr<CodeBuffer> {
 #if defined(__linux__)
 // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
 // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
@@ -596,7 +649,7 @@ namespace CPU {
     }
 #endif
 
-    auto Buffer = fextl::make_shared<CodeBuffer>(Size);
+    auto Buffer = fextl::make_shared<CodeBuffer>(Size, true, std::move(Prev));
 
 #ifdef FEX_IOS_HOST
     /* ml460 (#75): generation bookkeeping. prev_use_count at swap time is the
@@ -665,12 +718,12 @@ namespace CPU {
   }
 
   fextl::shared_ptr<CodeBuffer> CodeBufferManager::StartLargerCodeBuffer() {
-    if (!Latest) {
-      // Allocate initial CodeBuffer and return it
-      return GetLatest();
+    auto Prev = GetLatest();
+    if (!Prev) {
+      return Prev;
     }
 
-    auto NewCodeBufferSize = GetLatest()->AllocatedSize;
+    auto NewCodeBufferSize = Prev->AllocatedSize;
 #ifdef FEX_IOS_HOST
     // ml1052: tail carves are fixed-size and never coalesce, so a 16->32->64->128
     // ladder strands 112MB of odd-sized carves. A process that fills its first
@@ -679,7 +732,70 @@ namespace CPU {
 #else
     NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
 #endif
-    return AllocateNew(NewCodeBufferSize);
+    /* fh6-fex 0004: continue the chain instead of starting a new one. Without the link the
+     * buffer being replaced is freed as soon as the threads migrate, while exit links and
+     * lookup entries still point into its code -- the thread that jumps there faults on an
+     * unmapped page. AllocateNew sets Latest, so Prev stays referenced by the new chain.
+     *
+     * Bounded: past FEX_CODE_BUDGET_MB the chain stops growing and a fresh chain (and map)
+     * starts, which is the pre-0004 behaviour. Without this a long session would keep every
+     * generation's code and map alive forever. */
+    static const size_t CodeBudget = [] {
+      const char* Budget = getenv("FEX_CODE_BUDGET_MB");
+#ifdef FEX_IOS_HOST
+      /* The exec pool is ~896MB and the tail is the only place a 32MB carve comes from, so a
+       * 1GB default would pin the entire pool. Four generations (128MB) keeps the hot set
+       * alive -- ml1106 measured that ONE pinned generation already cost 2.1M recompiles
+       * when successors were refused, so the ceiling has to leave the tail room to breathe. */
+      return size_t {Budget ? strtoull(Budget, nullptr, 10) : 128} * 1024 * 1024;
+#else
+      return size_t {Budget ? strtoull(Budget, nullptr, 10) : 1024} * 1024 * 1024;
+#endif
+    }();
+    /* Name every rollover. The chain is the whole point of 0004, and a run whose log never
+     * says so cannot distinguish "translations survived the rollover" from "the link never
+     * happened and this is still the old behaviour". prev_use>1 means threads still hold the
+     * outgoing generation, i.e. it stays mapped because they may still return into it. */
+    {
+      static std::atomic<int> RollLogCount {0};
+      if (RollLogCount.fetch_add(1, std::memory_order_relaxed) < 32) {
+        LogMan::Msg::IFmt("[code-buffer] rollover chain={}MB +{}MB budget={}MB prev_use={}",
+                          Prev->ChainBytes >> 20, NewCodeBufferSize >> 20, CodeBudget >> 20,
+                          Prev.use_count());
+      }
+    }
+    if (Prev->ChainBytes + NewCodeBufferSize > CodeBudget) {
+      LogMan::Msg::IFmt("[code-buffer] chain at budget ({}MB + {}MB > {}MB), starting a new chain",
+                        Prev->ChainBytes >> 20, NewCodeBufferSize >> 20, CodeBudget >> 20);
+      return AllocateNew(NewCodeBufferSize);
+    }
+    return AllocateNew(NewCodeBufferSize, std::move(Prev));
+  }
+
+  fextl::shared_ptr<CodeBuffer> CodeBufferManager::StartOverflowCodeBuffer(const CodeBuffer* Prev) {
+    fextl::shared_ptr<CodeBuffer> LatestCopy;
+    {
+      std::scoped_lock lk {LatestMutex};
+      LatestCopy = Latest;
+    }
+    if (!LatestCopy) {
+      return AllocateNew(INITIAL_CODE_SIZE);
+    }
+    if (LatestCopy.get() != Prev) {
+      // Another thread already replaced it; hand back the new one.
+      return LatestCopy;
+    }
+
+    const auto NewCodeBufferSize = std::min<size_t>(LatestCopy->AllocatedSize * 2, MAX_CODE_SIZE);
+
+    static const size_t CodeBudget = [] {
+      const char* Budget = getenv("FEX_CODE_BUDGET_MB");
+      return size_t {Budget ? strtoull(Budget, nullptr, 10) : 1024} * 1024 * 1024;
+    }();
+    if (LatestCopy->ChainBytes + NewCodeBufferSize > CodeBudget) {
+      return nullptr;
+    }
+    return AllocateNew(NewCodeBufferSize, std::move(LatestCopy));
   }
 
 
@@ -899,12 +1015,20 @@ namespace CPU {
     if (CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
       return true;
     }
+    /* fh6-fex 0004: an older buffer of the current chain, then any live buffer at all.
+     * A thread that migrated to a newer chain can still be running blocks, or returning
+     * into them, in an older one. That buffer is still mapped, so the address is valid JIT
+     * code even though CurrentCodeBuffer does not name it -- treating it as native is how
+     * the signal path ends up with a context it cannot describe. */
+    if (CurrentCodeBuffer->ChainContains(Address)) {
+      return true;
+    }
     for (auto& Buffer : SignalHandlerCodeBuffers) {
       if (CheckCodeBuffer(*Buffer, Address)) {
         return true;
       }
     }
-    return false;
+    return CodeBuffer::AnyLiveContains(Address);
   }
 
 } // namespace CPU

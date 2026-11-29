@@ -617,7 +617,11 @@ public:
      * Their arenas outlive the map (freed only in ~GuestToHostMap), and
      * LoadIntoPoolSlot's relocation whitelist guarantees they hold no code-buffer
      * pointers, so this is safe to do. Off unless FEX_POOL_RETAIN=1. */
-    if (GuestToHostMap::PoolRetainEnabled() && Shared) {
+    /* fh6-fex 0004: a chained rollover shares ONE map between generations, so Prev's map and
+     * NewMap can now be the same object. Adopting from itself would move each pool arena's
+     * ownership onto the very map that already owns it, double-counting the budget. There is
+     * nothing to hand over when there is no old generation. */
+    if (GuestToHostMap::PoolRetainEnabled() && Shared && Shared != &NewMap) {
       /* ml#### 9.68: bounded. AdoptPooledStubsFrom keeps at most
        * GetRetainArenaBudget() arenas, so a run can no longer hand the image
        * loader a region with no room left in it. */

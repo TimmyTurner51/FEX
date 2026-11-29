@@ -56,9 +56,21 @@ namespace CPU {
     uint8_t* Ptr;
     size_t AllocatedSize; // including guard page; see UsableSize()
 
-    fextl::unique_ptr<GuestToHostMap> LookupCache;
+    /* fh6-fex 0004 (chained growth): shared by every buffer of one overflow chain.
+     * The old code buffer owned its map through a unique_ptr, and ChangeGuestToHostMapping
+     * only repoints Shared, so a rollover destroyed the map and every translation with it --
+     * including the ones already compiled for RIPs the game revisits constantly. Sharing the
+     * map across the chain turns those recompiles back into lookups. */
+    fextl::shared_ptr<GuestToHostMap> LookupCache;
 
-    CodeBuffer(size_t Size);
+    /* The buffer this one continues. The shared map hands out code from every buffer of the
+     * chain, so holding any of them keeps all older ones alive. */
+    const fextl::shared_ptr<CodeBuffer> PrevInChain;
+
+    // Allocation size of this buffer and all older ones in its chain.
+    const size_t ChainBytes;
+
+    CodeBuffer(size_t Size, bool ShouldBeNamed = true, fextl::shared_ptr<CodeBuffer> Prev = nullptr);
     CodeBuffer(const CodeBuffer&) = delete;
     CodeBuffer& operator=(const CodeBuffer&) = delete;
     CodeBuffer(CodeBuffer&& oth) = delete;
@@ -69,6 +81,22 @@ namespace CPU {
     /// Returns the number of bytes available for storing code
     size_t UsableSize() const {
       return AllocatedSize - FEXCore::Utils::FEX_PAGE_SIZE;
+    }
+
+    /* True if Address is in any code buffer still allocated, whichever chain it belongs to.
+     * A thread that moved to a newer chain can still be running linked blocks or call-ret
+     * returns in an older one. Signal-safe: reads the lockless live-range table. */
+    static bool AnyLiveContains(uintptr_t Address);
+
+    // True if Address is code in this buffer or an older one of its chain. Signal-safe.
+    bool ChainContains(uintptr_t Address) const {
+      for (const CodeBuffer* Buffer = this; Buffer; Buffer = Buffer->PrevInChain.get()) {
+        const auto Begin = reinterpret_cast<uintptr_t>(Buffer->Ptr);
+        if (Address >= Begin && Address < Begin + Buffer->UsableSize()) {
+          return true;
+        }
+      }
+      return false;
     }
   };
 
@@ -91,6 +119,12 @@ namespace CPU {
     // Subsequent calls to GetLatest will point to the returned buffer.
     fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
 
+    /* fh6-fex 0004: the latest buffer is full. Allocate fresh code memory that continues the
+     * chain and shares its GuestToHostMap, so every translation stays reachable instead of being
+     * recompiled. Returns the current latest if another thread already replaced `Prev`, or null
+     * once the chain would exceed FEX_CODE_BUDGET_MB (the caller then clears the code cache). */
+    fextl::shared_ptr<CodeBuffer> StartOverflowCodeBuffer(const CodeBuffer* Prev);
+
     // Write offset into the latest CodeBuffer
     std::size_t LatestOffset {};
 
@@ -111,7 +145,7 @@ namespace CPU {
   private:
     fextl::shared_ptr<CodeBuffer> Latest;
 
-    fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+    fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size, fextl::shared_ptr<CodeBuffer> Prev = nullptr);
   };
 
   class CPUBackend {
