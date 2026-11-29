@@ -507,13 +507,33 @@ public:
       }
     }
 
-    if (HostPtr && DynamicL1Cache()) {
+    /* ml1431: count on every L2/L3 hit. The instrument used to be gated on
+     * DynamicL1Cache() as well, which conflated two decisions: whether to
+     * RESIZE the table (a policy, off by default here) and whether to MEASURE
+     * how often L1 misses (always interesting). The gate made [l1-miss] print
+     * nothing at all in the one configuration that works on this target, so
+     * the miss rate and shape could only be observed with the flag that also
+     * exits Wine. Resizing stays gated below; only the counting is unconditional. */
+    if (HostPtr && (DynamicL1Cache() || Ml1431Shape())) {
       UpdateDynamicL1Stats(Thread, Address, ValidateCRC);
     }
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
 
     return HostPtr;
+  }
+
+  /* ml1431: opt-in so the measurement can never change the shipped fast path.
+   * FEX_L1SHAPE=1 turns on miss counting without enabling the resize policy
+   * that DynamicL1Cache() controls, which is the whole point: count in the
+   * configuration that works, instead of having to enable the flag that exits
+   * Wine. Read once; absent means off and the call site is unchanged. */
+  static bool Ml1431Shape() {
+    static const bool Enabled = [] {
+      const char* V = getenv("FEX_L1SHAPE");
+      return V && V[0] != '0';
+    }();
+    return Enabled;
   }
 
   void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t MissAddress, bool ValidateCRC = false) {
@@ -542,26 +562,54 @@ public:
        *     other forever. On a 184 MB binary that is easy to hit.
        *
        * Print the top few missing RIPs with the rate. Diagnostic only; the
-       * counts are plain racy increments on the same 2^20 cadence as the rate. */
-      static struct { uint64_t Rip; uint64_t N; } Top[4] {};
-      static std::atomic<uint64_t> IosRipSeq {0};
+       * counts are plain racy increments on the same 2^20 cadence as the rate.
+       *
+       * ml1431: this used to be four slots replaced round-robin by whichever
+       * distinct RIP was seen next (IosRipSeq & 3). With millions of distinct
+       * misses between prints that keeps the four MOST RECENTLY SEEN misses,
+       * not the hottest: the storm-era lines read top miss_rip[0]=...x65
+       * against 1,048,576 misses in the window, and a 4-entry live set cannot
+       * do better whatever the workload does. It could never answer the
+       * question it was built for, which is whether ONE RIP holds the storm
+       * (a bypassing entry path) or many do (2 MB congruence / resize churn).
+       *
+       * A direct-mapped counter bank answers it in one array index: if a single
+       * RIP holds most of the misses, its bucket holds most of the count and
+       * that is visible at once. Collisions only blur dominance when two RIPs
+       * are 1 KiB apart ((Rip >> 4) & 63), which is harmless for deciding
+       * "one vs many", and it costs one compare and one increment per miss. */
+      struct RipBucket { std::atomic<uint64_t> Rip; std::atomic<uint64_t> N; };
+      static RipBucket Buckets[64] {};
       {
-        bool Seen = false;
-        for (auto& E : Top) {
-          if (E.Rip == MissAddress) { E.N++; Seen = true; break; }
-        }
-        if (!Seen) {
-          bool Placed = false;
-          for (auto& E : Top) {
-            if (E.Rip == 0) { E.Rip = MissAddress; E.N = 1; Placed = true; break; }
-          }
-          if (!Placed) {
-            auto i = IosRipSeq.fetch_add(1, std::memory_order_relaxed) & 3;
-            Top[i].Rip = MissAddress;
-            Top[i].N = 1;
-          }
-        }
+        const uint64_t Key = (MissAddress >> 4) & 63;
+        /* ml1431b: count EVERY miss into its bucket, unconditionally. The first
+         * version reset a bucket whenever a different RIP claimed it, which
+         * reproduced the original defect in miniature: with a wide spread of
+         * distinct misses every bucket restarted at 1 and the report read
+         * "top bucket holds 0.0%" no matter what the workload did.
+         *
+         * Accumulating per bucket is what makes the question answerable. There
+         * are 64 buckets, so uniform traffic puts ~1.6% in each; if one RIP
+         * holds most of the misses its bucket holds most of the count, and the
+         * RIP stored alongside identifies it (the stored RIP is the most recent
+         * claimant, i.e. display only -- the COUNT is the evidence). */
+        Buckets[Key].N.fetch_add(1, std::memory_order_relaxed);
+        Buckets[Key].Rip.store(MissAddress, std::memory_order_relaxed);
       }
+      /* The two largest buckets, scanned only when a line is printed. */
+      auto TopBuckets = [](uint64_t& R0, uint64_t& N0, uint64_t& R1, uint64_t& N1) {
+        R0 = N0 = R1 = N1 = 0;
+        for (auto& B : Buckets) {
+          const uint64_t N = B.N.load(std::memory_order_relaxed);
+          if (N == 0) continue;
+          if (N > N0) {
+            R1 = R0; N1 = N0;
+            R0 = B.Rip.load(std::memory_order_relaxed); N0 = N;
+          } else if (N > N1) {
+            R1 = B.Rip.load(std::memory_order_relaxed); N1 = N;
+          }
+        }
+      };
       const uint64_t M = IosL1Misses.fetch_add(1, std::memory_order_relaxed) + 1;
       /* ml1340: how many of these misses were forced past L1 by ValidateCRC.
        *
@@ -583,12 +631,17 @@ public:
         const int64_t Now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const int64_t Last = IosL1LastNs.exchange(Now, std::memory_order_relaxed);
         if (Last) {
-          uint64_t R0 = Top[0].Rip, N0 = Top[0].N;
-          uint64_t R1 = Top[1].Rip, N1 = Top[1].N;
+          uint64_t R0, N0, R1, N1;
+          TopBuckets(R0, N0, R1, N1);
           LogMan::Msg::EFmt("[l1-miss] ml1124 {} L1 misses total, {:.0f}/s over the last 2^20; "
                             "top miss_rip[0]=0x{:x}x{} miss_rip[1]=0x{:x}x{} crc={}",
                             M, 1048576.0 * 1e9 / double(Now - Last), R0, N0, R1, N1,
                             IosL1MissesCRC.load(std::memory_order_relaxed));
+          /* ml1431: say outright whether one RIP explains the window. */
+          LogMan::Msg::EFmt("[l1-miss] ml1431 top bucket holds {:.1f}% of the last 2^20 misses ({})",
+                            100.0 * double(N0) / 1048576.0,
+                            N0 > 524288 ? "ONE RIP dominates: the block re-enters through a path that skips L1"
+                                        : "no single RIP dominates (uniform over 64 buckets would be 1.6%): suspect many-RIP aliasing or resize churn");
         }
       }
     }
@@ -612,7 +665,7 @@ public:
       const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
                                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
 
-      if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+      if (DynamicL1Cache() && AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
         if (CurrentL1Entries < MAX_L1_ENTRIES) {
           /* iOS-Madeira ml1401: recommit and zero the grown range.
            *
@@ -639,7 +692,7 @@ public:
           // Since we're in C-code, this is safe to update here.
           Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
         }
-      } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
+      } else if (DynamicL1Cache() && AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
         if (CurrentL1Entries > MIN_L1_ENTRIES) {
           CurrentL1Entries >>= 1;
           L1PointerMask = CurrentL1Entries - 1;
