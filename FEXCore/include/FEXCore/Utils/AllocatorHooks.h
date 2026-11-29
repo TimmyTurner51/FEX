@@ -243,7 +243,10 @@ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
     LOGMAN_MSG_A_FMT("Unknown VirtualProtect options combination");
   }
 
-  return ::VirtualProtect(Ptr, Size, prot, nullptr) == 0;
+  // Win32 VirtualProtect returns nonzero on success; mprotect (below) returns 0.
+  // Comparing to 0 inverts this helper, so a guard page that WAS armed reports
+  // failure and a real failure is silent. Callers treat true as success.
+  return ::VirtualProtect(Ptr, Size, prot, nullptr) != 0;
 }
 
 FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;

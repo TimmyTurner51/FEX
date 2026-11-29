@@ -1842,6 +1842,50 @@ void MaybeLogPoolStats(uint64_t RealCompiles) {
                     SMCStatBatches.load(std::memory_order_relaxed),
                     SMCStatSyncFallback.load(std::memory_order_relaxed),
                     RealCompiles);
+
+  /* ml#### 9.61: only when the A/B switch is on, so an unmodified run's log is
+   * byte-identical to today's and no existing parser sees a new line. Prints what
+   * actually moved across rollovers, which is the measurement the device run
+   * needs: adopted==0 with FEX_POOL_RETAIN=1 means the migration never fired.
+   *
+   * ml#### 9.68: arenas= and budget= are what make the bounded version readable.
+   * A run is only healthy if arenas= stays at or below budget= -- the unbounded
+   * build reported arenas climbing with no ceiling and starved the image loader.
+   *
+   * ml#### 9.73: arenas= is a SUM over the session (fetch_add, never subtracted),
+   * so it cannot show a ceiling -- it grows with every rollover even when the
+   * bound holds. Measured on device: arenas=872 with budget=16 on a run that
+   * never exhausted its pool and presented 9731 frames, which is what proved the
+   * field was being misread as a gauge. live= is the gauge the bound is actually
+   * about: the global count of pooled arenas currently owned by a live map,
+   * counted once by AddPoolArena's ownership path and decremented once by
+   * ~GuestToHostMap(). A healthy bounded run keeps live= at or below budget=;
+   * arenas= is only useful as how many handovers happened.
+   *
+   * Bounded and unbounded therefore read differently, which is the point:
+   * live= <= budget= means the bound holds; live= climbing past budget= means
+   * the bound is broken and the 9.68 starvation is back. */
+#ifdef FEX_IOS_HOST
+  if (GuestToHostMap::PoolRetainEnabled()) {
+    LogMan::Msg::EFmt("[pool-retain] enabled=1 adopted={} arenas={} live={} budget={} arenas_mb={}",
+                      GuestToHostMap::GetRetainedStubs().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetRetainedArenas().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetGlobalLivePoolArenas().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetRetainArenaBudget(),
+                      GuestToHostMap::GetRetainArenaBudget() * GuestToHostMap::PoolArenaSize / (1024 * 1024));
+  }
+#else
+  /* No GetGlobalLivePoolArenas() on this build, so the line keeps its 9.68 shape
+   * rather than inventing a gauge. A reader must treat a log without live= as
+   * unable to answer the bound question, which is what the verdict tool does. */
+  if (GuestToHostMap::PoolRetainEnabled()) {
+    LogMan::Msg::EFmt("[pool-retain] enabled=1 adopted={} arenas={} budget={} arenas_mb={}",
+                      GuestToHostMap::GetRetainedStubs().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetRetainedArenas().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetRetainArenaBudget(),
+                      GuestToHostMap::GetRetainArenaBudget() * GuestToHostMap::PoolArenaSize / (1024 * 1024));
+  }
+#endif
 }
 
 uint64_t PoolKey(const uint8_t* Insn, uint64_t Len, uint64_t Target) {
