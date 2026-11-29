@@ -169,6 +169,53 @@ struct GuestToHostMap {
     return MaxPoolArenas;
   }
 #endif
+  // ml#### 9.61 A/B switch. Off by default so the shipped behaviour is unchanged
+  // and one device run can flip it. FEX_POOL_RETAIN=1 retains pooled stubs across
+  // a rollover; the prediction that would falsify it is in the doc: real_compiles
+  // per window falls, the fresh-slot fraction drops below 1.00, and the arena
+  // count stops climbing.
+  static bool PoolRetainEnabled() {
+    static const bool On = []() -> bool {
+      if (const char* Env = std::getenv("FEX_POOL_RETAIN"); Env && *Env) {
+        return !(Env[0] == '0' && Env[1] == '\0');
+      }
+      return false;
+    }();
+    return On;
+  }
+  static std::atomic<uint64_t>& GetRetainedStubs() {
+    static std::atomic<uint64_t> Retained {0};
+    return Retained;
+  }
+  static std::atomic<uint64_t>& GetRetainedArenas() {
+    static std::atomic<uint64_t> Retained {0};
+    return Retained;
+  }
+  /* ml#### 9.68: retention is BOUNDED, and the bound is the whole point.
+   *
+   * An adopted arena is never returned to region C, which is what makes it worth
+   * keeping; it is also what starved the image loader. Measured on device: with
+   * the entire live set retained (64 arenas, ~150 MB of stubs) the JIT pool could
+   * not fit a 917 KB image and the game froze at 10 presented frames, while the
+   * same build with retention off presented 6603. The image loader carves from
+   * the same region the arenas come from, so the retained set has to be a fixed
+   * budget rather than everything that happens to still be mapped.
+   *
+   * 16 arenas = 64 MB by default: enough to keep a useful hot window of stubs
+   * across a rollover, small enough that the image loader still has the room the
+   * unbounded version ate. FEX_POOL_RETAIN_ARENAS overrides it. */
+  static uint32_t GetRetainArenaBudget() {
+    static const uint32_t Budget = []() -> uint32_t {
+      if (const char* Env = std::getenv("FEX_POOL_RETAIN_ARENAS"); Env && *Env) {
+        unsigned long V = std::strtoul(Env, nullptr, 10);
+        if (V <= MaxPoolArenas) {
+          return static_cast<uint32_t>(V);
+        }
+      }
+      return 16;
+    }();
+    return Budget;
+  }
   struct PoolSlotSet {
     std::array<PoolSlot, PoolSlotsPerEntry> Slots {};
     uint8_t Count {};
@@ -198,6 +245,122 @@ struct GuestToHostMap {
       }
     }
     return false;
+  }
+
+  /* ml#### 9.61: carry pooled stubs across a code-buffer rollover.
+   *
+   * A rollover does not clear this map, it ABANDONS it: the new generation's
+   * CodeBuffer constructs a brand-new empty GuestToHostMap and
+   * ChangeGuestToHostMapping only repoints Shared at it. So every translation
+   * dies with the old generation, including pooled stubs whose host code lives
+   * in arenas that are still mapped and still valid -- those arenas are only
+   * freed in ~GuestToHostMap(). Handing the entries and the arenas to the new
+   * generation turns a recompile into a lookup.
+   *
+   * Only pooled stubs qualify. LoadIntoPoolSlot's relocation whitelist proves
+   * they hold no code-buffer-relative host pointers: named symbol literals
+   * resolve to long-lived runtime addresses, NAMED_THUNK_MOVE resolves through
+   * CTX.ThunkHandler (context lifetime), guest-RIP literals carry GUEST
+   * addresses and are confined to the block, and CRC constants are guest data.
+   * An ordinary block can reference its own code buffer and must not migrate.
+   *
+   * Ownership moves with the entries, so exactly one map frees the arenas: the
+   * adopted ones are pushed into this map's OwnedPoolArenas and REMOVED from the
+   * source's vector. Only that prefix is removed -- whatever is left stays with
+   * the source and its destructor frees it as usual, which is how the budget is
+   * enforced without adding a free path (see GetRetainArenaBudget).
+   *
+   * The live-arena counter is deliberately NOT touched -- the arenas never
+   * stopped being live, only their owner changed. Decrementing here would corrupt
+   * the budget and eventually make AddPoolArena refuse a genuine request.
+   *
+   * BlockLinks are deliberately NOT moved: they are allocated from the source
+   * map's PMR arena and would dangle. A pooled stub is an entry point reached
+   * from the lookup cache, so it needs no inbound links to be found.
+   *
+   * Returns the number of entries adopted. */
+  size_t AdoptPooledStubsFrom(GuestToHostMap& Src) {
+    if (Src.PoolSlots.empty() || Src.OwnedPoolArenas.empty()) {
+      return 0;
+    }
+
+    // 0. How many arenas may this map still own? It is freshly constructed, so
+    // normally the whole budget; the OwnedPoolArenas term keeps the bound true
+    // even if a caller adopts into a map that has already carved arenas.
+    const size_t Budget = GetRetainArenaBudget();
+    size_t Room = OwnedPoolArenas.size() < Budget ? Budget - OwnedPoolArenas.size() : 0;
+    const uint32_t Count = PoolArenaCount.load(std::memory_order_relaxed);
+    const size_t IndexRoom = Count < MaxPoolArenas ? MaxPoolArenas - Count : 0;
+    if (IndexRoom < Room) {
+      Room = IndexRoom;
+    }
+
+    // 1. Adopt the NEWEST arenas that fit. Newest, because those hold the stubs
+    // the guest has been running most recently, which are the ones a rollover
+    // would otherwise cost a recompile of. Adopting a prefix instead would keep
+    // cold code and throw the hot window away.
+    const size_t Candidates = Src.OwnedPoolArenas.size();
+    const size_t Adopt = Candidates < Room ? Candidates : Room;
+    if (Adopt == 0) {
+      // Budget already spent: adopt nothing and let the source free its arenas
+      // normally. Declining is what keeps the retained set from growing.
+      return 0;
+    }
+    const size_t First = Candidates - Adopt;
+    for (size_t i = First; i < Candidates; ++i) {
+      uint8_t* Arena = Src.OwnedPoolArenas[i];
+      const uint32_t N = PoolArenaCount.load(std::memory_order_relaxed);
+      if (N >= MaxPoolArenas) {
+        break;
+      }
+      PoolArenaBase[N].store(reinterpret_cast<uintptr_t>(Arena), std::memory_order_relaxed);
+      PoolArenaCount.store(N + 1, std::memory_order_release);
+      OwnedPoolArenas.push_back(Arena);
+      /* ml#### 9.73: adoption must pay the same global-live-arena accounting as
+       * AddPoolArena with Owned=true. Without this the gauge is only ever
+       * DECREMENTED -- by ~GuestToHostMap(), which frees adopted arenas like any
+       * other -- so every adopted arena is invisible to it. Two consequences,
+       * both measured on device (9.73): the ArenaCap check in Core.cpp reads a
+       * count that excludes the retained set, and no telemetry can show that the
+       * budget bound holds. */
+#ifdef FEX_IOS_HOST
+      GetGlobalLivePoolArenas().fetch_add(1, std::memory_order_relaxed);
+#endif
+    }
+
+    // 2. Resume carving where the source stopped, so an adopted arena's free
+    // tail keeps being used instead of being stranded. Only if the cursor really
+    // is inside an adopted arena: the abandoned prefix's tail must never be
+    // written, because its arena is about to be freed by the source.
+    if (Src.PoolArenaCursor && InPoolArena(reinterpret_cast<uintptr_t>(Src.PoolArenaCursor))) {
+      PoolArenaCursor = Src.PoolArenaCursor;
+      PoolArenaEnd = Src.PoolArenaEnd;
+      Src.PoolArenaCursor = nullptr;
+      Src.PoolArenaEnd = nullptr;
+    }
+    if (Src.PoolSlotSeq > PoolSlotSeq) {
+      PoolSlotSeq = Src.PoolSlotSeq;
+    }
+
+    // 3. The source must not free what it no longer owns -- and must still free
+    // what it does. Removing the adopted suffix leaves the rest behind.
+    Src.OwnedPoolArenas.erase(Src.OwnedPoolArenas.begin(),
+                              Src.OwnedPoolArenas.begin() + First);
+
+    // 4. Migrate the slot sets and the block entries they stand for. The entry is
+    // migrated only if its host code really is inside an adopted arena, which
+    // excludes anything that spilled into the code buffer.
+    size_t Moved = 0;
+    for (auto& Entry : Src.PoolSlots) {
+      const auto It = Src.BlockList.find(Entry.first);
+      if (It == Src.BlockList.end() || !InPoolArena(It->second.HostCode)) {
+        continue;
+      }
+      BlockList.insert_or_assign(Entry.first, It->second);
+      PoolSlots.insert_or_assign(Entry.first, Entry.second);
+      ++Moved;
+    }
+    return Moved;
   }
 
   bool AddPoolArena(uint8_t* Base, bool Owned = false) {
@@ -450,6 +613,25 @@ public:
   // This interface requires the previous CodeBuffer to be provided despite not using it. This ensures the shared write lock is still valid.
   void ChangeGuestToHostMapping([[maybe_unused]] CPU::CodeBuffer& Prev, GuestToHostMap& NewMap, const LookupCacheWriteLockToken& lk) {
     ClearThreadLocalCaches(lk);
+#ifdef FEX_IOS_HOST
+    /* ml#### 9.61: the rollover abandons this map rather than clearing it, so the
+     * pooled stubs die with the generation unless they are handed to the new one.
+     * Their arenas outlive the map (freed only in ~GuestToHostMap), and
+     * LoadIntoPoolSlot's relocation whitelist guarantees they hold no code-buffer
+     * pointers, so this is safe to do. Off unless FEX_POOL_RETAIN=1. */
+    if (GuestToHostMap::PoolRetainEnabled() && Shared) {
+      /* ml#### 9.68: bounded. AdoptPooledStubsFrom keeps at most
+       * GetRetainArenaBudget() arenas, so a run can no longer hand the image
+       * loader a region with no room left in it. */
+      const size_t ArenasBefore = NewMap.OwnedPoolArenas.size();
+      const size_t Moved = NewMap.AdoptPooledStubsFrom(*Shared);
+      if (Moved) {
+        const size_t Adopted = NewMap.OwnedPoolArenas.size() - ArenasBefore;
+        GuestToHostMap::GetRetainedStubs().fetch_add(Moved, std::memory_order_relaxed);
+        GuestToHostMap::GetRetainedArenas().fetch_add(Adopted, std::memory_order_relaxed);
+      }
+    }
+#endif
     Shared = &NewMap;
   }
 

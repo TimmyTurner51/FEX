@@ -1842,6 +1842,43 @@ void MaybeLogPoolStats(uint64_t RealCompiles) {
                     SMCStatBatches.load(std::memory_order_relaxed),
                     SMCStatSyncFallback.load(std::memory_order_relaxed),
                     RealCompiles);
+
+  /* ml#### 9.61: only when the A/B switch is on, so an unmodified run's log is
+   * byte-identical to today's and no existing parser sees a new line. Prints what
+   * actually moved across rollovers, which is the measurement the device run
+   * needs: adopted==0 with FEX_POOL_RETAIN=1 means the migration never fired.
+   *
+   * ml#### 9.68: arenas= and budget= are what make the bounded version readable.
+   * A run is only healthy if arenas= stays at or below budget= -- the unbounded
+   * build reported arenas climbing with no ceiling and starved the image loader.
+   *
+   * ml#### 9.73: arenas= is a SUM over the session (fetch_add, never subtracted),
+   * so it cannot show a ceiling -- it grows with every rollover even when the
+   * bound holds. live= is the gauge the bound is actually about: the global
+   * count of pooled arenas currently owned by a live map, which adoption now
+   * increments and ~GuestToHostMap() decrements. A healthy bounded run keeps
+   * live= at or below budget=; arenas= is only useful as a scaling of how many
+   * handovers happened.
+   *
+   * Bounded and unbounded therefore read differently, which is the point:
+   * live= <= budget= means the bound holds; live= climbing past budget= means
+   * the bound is broken and the 9.68 starvation is back. */
+  if (GuestToHostMap::PoolRetainEnabled()) {
+#ifdef FEX_IOS_HOST
+    LogMan::Msg::EFmt("[pool-retain] enabled=1 adopted={} arenas={} live={} budget={} arenas_mb={}",
+                      GuestToHostMap::GetRetainedStubs().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetRetainedArenas().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetGlobalLivePoolArenas().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetRetainArenaBudget(),
+                      GuestToHostMap::GetRetainArenaBudget() * GuestToHostMap::PoolArenaSize / (1024 * 1024));
+#else
+    LogMan::Msg::EFmt("[pool-retain] enabled=1 adopted={} arenas={} budget={} arenas_mb={}",
+                      GuestToHostMap::GetRetainedStubs().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetRetainedArenas().load(std::memory_order_relaxed),
+                      GuestToHostMap::GetRetainArenaBudget(),
+                      GuestToHostMap::GetRetainArenaBudget() * GuestToHostMap::PoolArenaSize / (1024 * 1024));
+#endif
+  }
 }
 
 uint64_t PoolKey(const uint8_t* Insn, uint64_t Len, uint64_t Target) {
