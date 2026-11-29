@@ -752,6 +752,24 @@ namespace CPU {
       return size_t {Budget ? strtoull(Budget, nullptr, 10) : 1024} * 1024 * 1024;
 #endif
     }();
+    /* Kill switch. The chain is the point of 0004 but it is also the change that makes a
+     * generation outlive its rollover, so a run that misbehaves has to be able to ask "is
+     * this the chain?" on the SAME binary -- rebuilding the other arm changes the FEX base,
+     * the pool layout and the component set, and then the comparison measures none of them.
+     * FEX_CHAIN_GROWTH=0 restores the pre-0004 behaviour exactly (fresh map, no PrevInChain,
+     * old buffer freed as soon as its refs drop). */
+    static const bool ChainGrowth = [] {
+      const char* Off = getenv("FEX_CHAIN_GROWTH");
+      return !(Off && *Off == '0');
+    }();
+    if (!ChainGrowth) {
+      static std::atomic<int> PlainLogCount {0};
+      if (PlainLogCount.fetch_add(1, std::memory_order_relaxed) < 32) {
+        LogMan::Msg::IFmt("[code-buffer] rollover chain=OFF (FEX_CHAIN_GROWTH=0) +{}MB prev_use={}",
+                          NewCodeBufferSize >> 20, Prev.use_count());
+      }
+      return AllocateNew(NewCodeBufferSize);
+    }
     /* Name every rollover. The chain is the whole point of 0004, and a run whose log never
      * says so cannot distinguish "translations survived the rollover" from "the link never
      * happened and this is still the old behaviour". prev_use>1 means threads still hold the
