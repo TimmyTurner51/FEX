@@ -780,19 +780,43 @@ public:
         Buckets[Key].N.fetch_add(1, std::memory_order_relaxed);
         Buckets[Key].Rip.store(MissAddress, std::memory_order_relaxed);
       }
-      /* The two largest buckets, scanned only when a line is printed. */
-      auto TopBuckets = [](uint64_t& R0, uint64_t& N0, uint64_t& R1, uint64_t& N1) {
+      /* The two largest buckets IN THE WINDOW, scanned only when a line is printed.
+       *
+       * ml1431c: the buckets accumulate for the whole session, but the line divides
+       * by ONE window (2^20), so the reported share was cumulative/window and could
+       * not be a percentage at all: on device it read 3036.9%, i.e. N0 ~= 31.8M
+       * against a 1,048,576 window. That also invalidated the verdict next to it --
+       * the dominance test was `N0 > 524288`, which a cumulative counter passes
+       * trivially after a few minutes whatever the workload does, so "ONE RIP
+       * dominates: the block re-enters through a path that skips L1" was asserted,
+       * not measured, and it steers the fix at the wrong subsystem.
+       *
+       * So keep the previous snapshot and report the DELTA since the last print.
+       * The denominator is the summed delta rather than 2^20 exactly (concurrent
+       * misses race the tick); the sum is what the buckets actually saw in the
+       * window, which makes the shares self-consistent and <=100% by construction.
+       * The stored RIP is still the most recent claimant, i.e. display only. */
+      static uint64_t Prev[64] {};
+      auto TopBuckets = [](uint64_t& R0, uint64_t& N0, uint64_t& R1, uint64_t& N1,
+                           uint64_t& WindowTotal, uint64_t& WindowMisses) {
         R0 = N0 = R1 = N1 = 0;
+        WindowTotal = 0;
+        unsigned i = 0;
         for (auto& B : Buckets) {
           const uint64_t N = B.N.load(std::memory_order_relaxed);
-          if (N == 0) continue;
-          if (N > N0) {
+          const uint64_t D = N - Prev[i];
+          Prev[i] = N;
+          ++i;
+          WindowTotal += D;
+          if (D == 0) continue;
+          if (D > N0) {
             R1 = R0; N1 = N0;
-            R0 = B.Rip.load(std::memory_order_relaxed); N0 = N;
-          } else if (N > N1) {
-            R1 = B.Rip.load(std::memory_order_relaxed); N1 = N;
+            R0 = B.Rip.load(std::memory_order_relaxed); N0 = D;
+          } else if (D > N1) {
+            R1 = B.Rip.load(std::memory_order_relaxed); N1 = D;
           }
         }
+        WindowMisses = WindowTotal;
       };
       const uint64_t M = IosL1Misses.fetch_add(1, std::memory_order_relaxed) + 1;
       /* ml1340: how many of these misses were forced past L1 by ValidateCRC.
@@ -815,17 +839,25 @@ public:
         const int64_t Now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const int64_t Last = IosL1LastNs.exchange(Now, std::memory_order_relaxed);
         if (Last) {
-          uint64_t R0, N0, R1, N1;
-          TopBuckets(R0, N0, R1, N1);
+          uint64_t R0, N0, R1, N1, WindowTotal, WindowMisses;
+          TopBuckets(R0, N0, R1, N1, WindowTotal, WindowMisses);
+          /* ml1431c: `0x{:x}x{}` printed as `0x7071410000x31844199` -- address and
+           * count run together with no separator, so it cannot be read off the log.
+           * The count goes in parentheses, and the share below is that count over
+           * the window, so both are directly checkable against each other. */
           LogMan::Msg::EFmt("[l1-miss] ml1124 {} L1 misses total, {:.0f}/s over the last 2^20; "
-                            "top miss_rip[0]=0x{:x}x{} miss_rip[1]=0x{:x}x{} crc={}",
+                            "top miss_rip[0]=0x{:x} ({}) miss_rip[1]=0x{:x} ({}) crc={}",
                             M, 1048576.0 * 1e9 / double(Now - Last), R0, N0, R1, N1,
                             IosL1MissesCRC.load(std::memory_order_relaxed));
-          /* ml1431: say outright whether one RIP explains the window. */
-          LogMan::Msg::EFmt("[l1-miss] ml1431 top bucket holds {:.1f}% of the last 2^20 misses ({})",
-                            100.0 * double(N0) / 1048576.0,
-                            N0 > 524288 ? "ONE RIP dominates: the block re-enters through a path that skips L1"
-                                        : "no single RIP dominates (uniform over 64 buckets would be 1.6%): suspect many-RIP aliasing or resize churn");
+          /* ml1431: say outright whether one RIP explains the window. The threshold
+           * is half the misses the buckets actually saw this window, which is what
+           * "one RIP dominates" means; below it, say so rather than guessing. */
+          const double Share = WindowMisses ? 100.0 * double(N0) / double(WindowMisses) : 0.0;
+          LogMan::Msg::EFmt("[l1-miss] ml1431 top bucket holds {:.1f}% of {} window misses ({})",
+                            Share, WindowMisses,
+                            N0 > WindowMisses / 2
+                                ? "ONE RIP dominates: the block re-enters through a path that skips L1"
+                                : "no single RIP dominates (uniform over 64 buckets would be 1.6%): suspect many-RIP aliasing or resize churn");
         }
       }
     }

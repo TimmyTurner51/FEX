@@ -149,23 +149,39 @@ static volatile uint64_t g_cb_real_compiles = 0;
  * distinction decides the fix, and one run answers it. Diagnostic only:
  * benign races on these fields cost nothing, and nothing here allocates (a
  * LogMan/fmt call inside the compile path re-enters rpmalloc -- see ml620). */
-#define CB_RIP_SLOTS 16
+#define CB_RIP_SLOTS 1024
 static struct { uint64_t rip; uint64_t n; } g_cb_rip_hist[CB_RIP_SLOTS];
-static volatile uint64_t g_cb_rip_seq = 0;
+/* iOS-Madeira 2026-11-29: the table used to be 16 slots filled in order and then
+ * overwritten pseudo-randomly, so after the first 16 distinct compiles every entry
+ * was n=1 and "top_rip[0..2]" named whatever had compiled most recently. The
+ * dominant-RIP test therefore could not fail, which is the same defect 0004 fixed
+ * in the L1-miss buckets. A direct-mapped table keyed by RIP keeps real counts, and
+ * the two extra counters answer the question the histogram exists for: a storm
+ * concentrated on a few RIPs (repeat) is invalidation/thrash, one spread over
+ * thousands (new) is genuinely new code. A collision replaces the slot and counts
+ * as new, so `repeat` is a LOWER bound on thrash -- never overstates it. */
+static volatile uint64_t g_cb_rip_new = 0;     /* first sighting of a RIP */
+static volatile uint64_t g_cb_rip_repeat = 0;  /* recompile of a RIP still in its slot */
 static volatile uint64_t g_cb_reals_last_summary = 0;
 
+/* Fibonacci hash: GuestRIPs are page- and block-aligned, so the low bits are
+ * nearly all zero and useless as an index; the top bits of the product are not. */
+static inline unsigned cb_rip_index(uint64_t Rip) {
+  return (unsigned)((Rip * 0x9E3779B97F4A7C15ull) >> 54) & (CB_RIP_SLOTS - 1);
+}
+
 static void cb_note_compile_rip(uint64_t Rip) {
-  unsigned i;
-  for (i = 0; i < CB_RIP_SLOTS; i++) {
-    if (g_cb_rip_hist[i].rip == Rip) { g_cb_rip_hist[i].n++; return; }
+  unsigned i = cb_rip_index(Rip);
+  if (g_cb_rip_hist[i].rip == Rip) {
+    __sync_add_and_fetch(&g_cb_rip_hist[i].n, 1);
+    __sync_add_and_fetch(&g_cb_rip_repeat, 1);
+    return;
   }
-  for (i = 0; i < CB_RIP_SLOTS; i++) {
-    if (g_cb_rip_hist[i].rip == 0) { g_cb_rip_hist[i].rip = Rip; g_cb_rip_hist[i].n = 1; return; }
-  }
-  /* Table full: replace a pseudo-random slot. Bounded work, no locking. */
-  i = (unsigned)(__sync_add_and_fetch(&g_cb_rip_seq, 1) % CB_RIP_SLOTS);
+  /* Empty slot, or a collision with a different RIP. Either way this RIP was not
+   * counted here before, so it is not evidence of thrash. */
   g_cb_rip_hist[i].rip = Rip;
   g_cb_rip_hist[i].n = 1;
+  __sync_add_and_fetch(&g_cb_rip_new, 1);
 }
 
 #if defined(FEX_IOS_HOST) && defined(_WIN32)
@@ -2758,7 +2774,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         for (i = 0; i < CB_RIP_SLOTS; i++) {
           uint64_t N = g_cb_rip_hist[i].n;
           uint64_t R = g_cb_rip_hist[i].rip;
-          if (!R || !N) continue;
+          if (!R || N < 2) continue;   /* n==1 means "seen once", not a hot RIP */
           for (k = 0; k < 3; k++) {
             if (N > Top3N[k]) {
               for (unsigned j = 2; j > k; j--) { Top3N[j] = Top3N[j - 1]; Top3Rip[j] = Top3Rip[j - 1]; }
@@ -2767,9 +2783,14 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
             }
           }
         }
-        LogMan::Msg::EFmt("[CB_COMPILE] dcompiles={} cumulative={} top_rip[0]=0x{:x}x{} "
-                          "top_rip[1]=0x{:x}x{} top_rip[2]=0x{:x}x{}",
-                          RealsNow - PrevReals, RealsNow,
+        uint64_t Rep = g_cb_rip_repeat;
+        uint64_t New = g_cb_rip_new;
+        uint64_t Seen = Rep + New;
+        LogMan::Msg::EFmt("[CB_COMPILE] dcompiles={} cumulative={} repeats={} news={} "
+                          "repeat_share={}% top_rip[0]=0x{:x}({}) top_rip[1]=0x{:x}({}) "
+                          "top_rip[2]=0x{:x}({})",
+                          RealsNow - PrevReals, RealsNow, Rep, New,
+                          (Seen > 0) ? (100 * Rep / Seen) : 0,
                           Top3Rip[0], Top3N[0], Top3Rip[1], Top3N[1], Top3Rip[2], Top3N[2]);
       }
 
